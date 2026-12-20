@@ -1,0 +1,56 @@
+name: Refresh cards
+
+on:
+  schedule:
+    - cron: "23 8 * * *" # daily, 00:23 PST / 01:23 PDT
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cards
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Refresh language totals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOGIN: ${{ github.repository_owner }}
+        run: |
+          # Bytes of code per language across public repos, leaving out forks and this repo.
+          gh api graphql -f login="$LOGIN" -f query='
+            query($login: String!) {
+              user(login: $login) {
+                repositories(first: 100, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC) {
+                  nodes { name languages(first: 30) { edges { size node { name } } } }
+                }
+              }
+            }' > "$RUNNER_TEMP/raw.json"
+          jq --arg login "$LOGIN" '[.data.user.repositories.nodes[] | select(.name != $login) | .languages.edges[]]
+            | group_by(.node.name) | map({key: .[0].node.name, value: (map(.size) | add)})
+            | sort_by(-.value) | from_entries' "$RUNNER_TEMP/raw.json" > "$RUNNER_TEMP/languages.json"
+          jq -e 'length > 0' "$RUNNER_TEMP/languages.json"
+          mv "$RUNNER_TEMP/languages.json" data/languages.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Render and commit the cards
+        run: |
+          pip install --quiet -r requirements.txt
+          python build_cards.py
+          git add data/languages.json cards
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh cards"
+          git push
